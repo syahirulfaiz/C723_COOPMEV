@@ -352,6 +352,73 @@ def bootstrap_interval(
     )
 
 
+def annotate_paired_intervals(ax: Any, table: pd.DataFrame) -> None:
+    """Label means and interval ends without covering the zero reference."""
+    def dollars(value: float) -> str:
+        magnitude = abs(value)
+        if magnitude == 0:
+            return "$0.00"
+        sign = "−" if value < 0 else "+"
+        amount = f"{magnitude:.2e}" if magnitude < 0.01 or magnitude >= 1e7 else f"{magnitude:,.2f}"
+        return f"{sign}${amount}"
+
+    figure = ax.figure
+    rows = table[["mean_difference_usd", "ci95_low_usd", "ci95_high_usd"]].to_numpy()
+    labels = []
+    for y, (mean, low, high) in enumerate(rows):
+        if not np.isfinite([mean, low, high]).all():
+            continue
+        center = ax.annotate(dollars(mean), (mean, y), xytext=(0, 8), textcoords="offset points",
+                             ha="center", va="bottom", fontsize=8, fontweight="bold", color="#A8191B")
+        ends = [ax.annotate(dollars(value), (value, y), xytext=(0, -8), textcoords="offset points",
+                            ha="center", va="top", fontsize=7, color="#444444")
+                for value in (low, high)]
+        labels.append((y, (mean, low, high), [center, *ends]))
+
+    # Measure the rendered labels, then adjust only their point offsets, not their data anchors.
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+    pixels_per_point = renderer.points_to_pixels(1)
+    edge_left, edge_right = ax.bbox.xmin, ax.bbox.xmax
+    zero = ax.transData.transform((0, 0))[0]
+    pad = 3 * pixels_per_point
+    for y, values, artists in labels:
+        placed = []
+        for idx, (value, artist) in enumerate(zip(values, artists)):
+            x, row_y = ax.transData.transform((value, y))
+            # The original plot has little vertical space at its first and last rows.
+            room = (ax.bbox.ymax - row_y if idx == 0 else row_y - ax.bbox.ymin) / pixels_per_point
+            offset = min(8, max(4.5, room - artist.get_fontsize() - 1))
+            artist.set_fontsize(min(artist.get_fontsize(), max(3, room - offset - 1)))
+            half = artist.get_window_extent(renderer).width / 2
+            left, right = edge_left + half + pad, edge_right - half - pad
+            if value < 0 or (value == 0 and idx == 1):
+                right = min(right, zero - half - pad)
+            else:
+                left = max(left, zero + half + pad)
+            if left > right:  # Not enough room on this side of zero: fit inside the plot instead.
+                left, right = edge_left + half + pad, edge_right - half - pad
+            center = min(max(x, left), right)
+            placed.append((artist, x, center, half, offset if idx == 0 else -offset))
+
+        # Separate narrow intervals horizontally so even the lowest row fits the original frame.
+        low, high = placed[1:]
+        if low[2] + low[3] + pad > high[2] - high[3]:
+            gap = low[3] + high[3] + pad
+            left = edge_left + low[3] + pad
+            right = edge_right - high[3] - pad
+            middle = min(max((low[2] + high[2]) / 2, left + gap / 2), right - gap / 2)
+            if high[1] <= zero and zero - pad - high[3] - gap / 2 >= left + gap / 2:
+                middle = min(middle, zero - pad - high[3] - gap / 2)
+            elif low[1] >= zero and zero + pad + low[3] + gap / 2 <= right - gap / 2:
+                middle = max(middle, zero + pad + low[3] + gap / 2)
+            placed[1] = (low[0], low[1], middle - gap / 2, low[3], low[4])
+            placed[2] = (high[0], high[1], middle + gap / 2, high[3], high[4])
+
+        for artist, x, center, _, offset in placed:
+            artist.set_position(((center - x) / pixels_per_point, offset))
+
+
 def paired_bootstrap_figure(
     paired: pd.DataFrame,
     output_dir: Path,
@@ -433,6 +500,7 @@ def paired_bootstrap_figure(
     axes[1].set_title("Bootstrap distribution")
     figure.suptitle(f"Communication value: {condition_a} minus {condition_b} (paired ON minus OFF)", fontsize=10.0)
     condition_footer(figure, (condition_a, condition_b))
+    annotate_paired_intervals(axes[0], table)
     save_figure(figure, output_dir, "COSC723_paired_proposed_minus_B2_bootstrap95", formats, dpi)
     return table
 
